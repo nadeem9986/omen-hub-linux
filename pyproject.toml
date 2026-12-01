@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "omen-gaming-hub-linux"
+version = "1.0.0"
+description = "Native Linux GTK4 port of HP OMEN Gaming Hub (Performance, Fan Control, Vitals, Optimizer, Network, Games)"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+omen-gaming-hub = "omen_hub.ui:run"
+
+[tool.setuptools.packages.find]
+include = ["omen_hub*"]
+
+[tool.setuptools.package-data]
+omen_hub = ["style.css"]

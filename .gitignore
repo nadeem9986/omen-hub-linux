@@ -1,0 +1,11 @@
+# Python & packaging artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.deb_build/
+dist/
+build/
+.venv/
+
+# Original proprietary Windows installer stub (do not redistribute)
+OMEN_Gaming_Hub_V1101.2611.2.0.exe
