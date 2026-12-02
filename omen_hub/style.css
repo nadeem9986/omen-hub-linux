@@ -1,26 +1,29 @@
-window, .omen-window {
+/* =========================================================
+   DARK MODE (default when system prefers dark)
+   ========================================================= */
+window.omen-dark, .omen-dark.omen-window {
     background-color: #0b0d12;
     color: #eef1f6;
 }
 
-.omen-sidebar {
+.omen-dark .omen-sidebar {
     background-color: #0f1219;
-    border-right: 1px solid #1e2433;
+    border-right: 1px solid #1d2332;
 }
 
-.omen-brand-box {
+.omen-dark .omen-brand-box {
     padding: 18px 16px 14px 16px;
-    border-bottom: 1px solid #1e2433;
+    border-bottom: 1px solid #1d2332;
 }
 
-.omen-brand-title {
+.omen-dark .omen-brand-title {
     font-size: 16px;
     font-weight: 800;
     letter-spacing: 1.5px;
     color: #ffffff;
 }
 
-.omen-brand-sub {
+.omen-dark .omen-brand-sub {
     font-size: 11px;
     color: #8c96ad;
     letter-spacing: 0.5px;
@@ -28,101 +31,344 @@ window, .omen-window {
 
 .omen-nav-list {
     background: transparent;
-    padding: 10px 8px;
+    padding: 10px 10px;
 }
 
 .omen-nav-list row {
     border-radius: 10px;
     margin: 3px 0;
-    padding: 10px 12px;
-    color: #a9b3c9;
+    padding: 10px 14px;
+    border: 1px solid transparent;
     transition: background-color 150ms ease;
 }
 
-.omen-nav-list row:hover {
+.omen-dark .omen-nav-list row {
+    color: #a9b3c9;
+}
+
+.omen-dark .omen-nav-list row:hover {
     background-color: #171c28;
     color: #ffffff;
 }
 
-.omen-nav-list row:selected {
-    background-color: alpha(#e4002b, 0.18);
-    border-left: 3px solid #e4002b;
+.omen-dark .omen-nav-list row:selected {
+    background: linear-gradient(90deg, alpha(#e4002b, 0.22), alpha(#e4002b, 0.08));
+    border: 1px solid alpha(#e4002b, 0.22);
     color: #ffffff;
     font-weight: 700;
 }
 
-.omen-topbar {
+.omen-dark .omen-topbar {
     background-color: #0f1219;
-    border-bottom: 1px solid #1e2433;
+    border-bottom: 1px solid #1d2332;
     padding: 12px 20px;
 }
 
-.omen-page-title {
+.omen-dark .omen-page-title {
     font-size: 20px;
     font-weight: 800;
     color: #ffffff;
 }
 
-.omen-card {
+.omen-dark .omen-card,
+.omen-dark .omen-card-accent {
     background-color: #131722;
     border: 1px solid #22293a;
     border-radius: 14px;
     padding: 16px;
 }
 
-.omen-card-accent {
-    background-color: #151926;
-    border: 1px solid alpha(#e4002b, 0.45);
-    border-radius: 14px;
-    padding: 16px;
-}
-
-.omen-card-title {
+.omen-dark .omen-card-title {
     font-size: 12px;
     font-weight: 700;
     letter-spacing: 0.9px;
     color: #8b95ab;
 }
 
-.omen-metric-big {
+.omen-dark .omen-metric-big {
     font-size: 28px;
     font-weight: 800;
     color: #ffffff;
 }
 
-.omen-metric-sub {
+.omen-dark .omen-metric-sub {
     font-size: 12px;
     color: #9ba5bc;
 }
 
-.omen-badge {
+.omen-dark .omen-badge {
     background-color: #1d2333;
     border: 1px solid #2d364d;
-    border-radius: 999px;
-    padding: 4px 10px;
+    border-radius: 8px;
+    padding: 6px 12px;
     font-size: 11px;
     font-weight: 700;
     color: #c9d2e6;
 }
 
-.omen-badge-hot {
-    background-color: alpha(#e4002b, 0.22);
-    border: 1px solid #e4002b;
-    color: #ff6b85;
+.omen-dark button.omen-btn-secondary {
+    background-color: #1c2231;
+    color: #e2e8f0;
+    font-weight: 600;
+    border-radius: 10px;
+    padding: 9px 16px;
+    border: 1px solid #2e374d;
 }
 
-.omen-badge-cool {
-    background-color: alpha(#00c8ff, 0.18);
-    border: 1px solid #00c8ff;
-    color: #7ee3ff;
+.omen-dark button.omen-btn-secondary:hover {
+    background-color: #252d40;
 }
 
-.omen-badge-ok {
-    background-color: alpha(#22c55e, 0.18);
-    border: 1px solid #22c55e;
-    color: #86efac;
+.omen-dark button.omen-mode-btn {
+    background-color: #141926;
+    border: 1px solid #262f44;
+    border-radius: 12px;
+    padding: 14px;
+    color: #cbd5e1;
 }
 
+.omen-dark button.omen-mode-btn:hover {
+    border-color: #495676;
+    background-color: #1a2030;
+}
+
+.omen-dark button.omen-mode-btn.active {
+    background-color: alpha(#e4002b, 0.16);
+    border: 1px solid alpha(#e4002b, 0.55);
+    color: #ffffff;
+}
+
+.omen-dark progressbar trough {
+    background-color: #1e2433;
+    border-radius: 999px;
+    min-height: 8px;
+}
+
+.omen-dark .omen-row-item {
+    background-color: #161b28;
+    border: 1px solid #22293a;
+    border-radius: 10px;
+    padding: 10px 14px;
+    margin: 4px 0;
+}
+
+.omen-dark .omen-core-tile {
+    background-color: #161b28;
+    border: 1px solid #22293a;
+    border-radius: 10px;
+    padding: 10px 12px;
+}
+
+.omen-dark .omen-thread-active {
+    color: #4ade80;
+    font-weight: 700;
+    font-size: 11px;
+}
+
+.omen-dark .omen-thread-idle {
+    color: #64748b;
+    font-weight: 600;
+    font-size: 11px;
+}
+
+.omen-dark .omen-pref-tag {
+    background-color: alpha(#f59e0b, 0.16);
+    border: 1px solid alpha(#f59e0b, 0.35);
+    color: #fbbf24;
+    border-radius: 6px;
+    padding: 1px 6px;
+    font-size: 10px;
+    font-weight: 700;
+}
+
+.omen-dark toast {
+    background-color: #1b2232;
+    color: #eef1f6;
+    border: 1px solid #2e3850;
+    border-radius: 10px;
+}
+
+/* =========================================================
+   LIGHT MODE (synced automatically with Ubuntu appearance)
+   ========================================================= */
+window.omen-light, .omen-light.omen-window {
+    background-color: #f3f5f9;
+    color: #0f172a;
+}
+
+.omen-light .omen-sidebar {
+    background-color: #ffffff;
+    border-right: 1px solid #e2e8f0;
+}
+
+.omen-light .omen-brand-box {
+    padding: 18px 16px 14px 16px;
+    border-bottom: 1px solid #e2e8f0;
+}
+
+.omen-light .omen-brand-title {
+    font-size: 16px;
+    font-weight: 800;
+    letter-spacing: 1.5px;
+    color: #0f172a;
+}
+
+.omen-light .omen-brand-sub {
+    font-size: 11px;
+    color: #64748b;
+    letter-spacing: 0.5px;
+}
+
+.omen-light .omen-nav-list row {
+    color: #475569;
+}
+
+.omen-light .omen-nav-list row:hover {
+    background-color: #f1f5f9;
+    color: #0f172a;
+}
+
+.omen-light .omen-nav-list row:selected {
+    background: linear-gradient(90deg, alpha(#e4002b, 0.14), alpha(#e4002b, 0.05));
+    border: 1px solid alpha(#e4002b, 0.20);
+    color: #b80022;
+    font-weight: 700;
+}
+
+.omen-light .omen-topbar {
+    background-color: #ffffff;
+    border-bottom: 1px solid #e2e8f0;
+    padding: 12px 20px;
+}
+
+.omen-light .omen-page-title {
+    font-size: 20px;
+    font-weight: 800;
+    color: #0f172a;
+}
+
+.omen-light .omen-card,
+.omen-light .omen-card-accent {
+    background-color: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-radius: 14px;
+    padding: 16px;
+    box-shadow: 0 1px 3px alpha(#0f172a, 0.04);
+}
+
+.omen-light .omen-card-title {
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.9px;
+    color: #64748b;
+}
+
+.omen-light .omen-metric-big {
+    font-size: 28px;
+    font-weight: 800;
+    color: #0f172a;
+}
+
+.omen-light .omen-metric-sub {
+    font-size: 12px;
+    color: #475569;
+}
+
+.omen-light .omen-badge {
+    background-color: #f1f5f9;
+    border: 1px solid #cbd5e1;
+    border-radius: 8px;
+    padding: 6px 12px;
+    font-size: 11px;
+    font-weight: 700;
+    color: #334155;
+}
+
+.omen-light button.omen-btn-secondary {
+    background-color: #f1f5f9;
+    color: #1e293b;
+    font-weight: 600;
+    border-radius: 10px;
+    padding: 9px 16px;
+    border: 1px solid #cbd5e1;
+}
+
+.omen-light button.omen-btn-secondary:hover {
+    background-color: #e2e8f0;
+}
+
+.omen-light button.omen-mode-btn {
+    background-color: #f8fafc;
+    border: 1px solid #dbe2ec;
+    border-radius: 12px;
+    padding: 14px;
+    color: #1e293b;
+}
+
+.omen-light button.omen-mode-btn:hover {
+    border-color: #94a3b8;
+    background-color: #f1f5f9;
+}
+
+.omen-light button.omen-mode-btn.active {
+    background-color: alpha(#e4002b, 0.10);
+    border: 1px solid alpha(#e4002b, 0.55);
+    color: #9f001e;
+}
+
+.omen-light progressbar trough {
+    background-color: #e2e8f0;
+    border-radius: 999px;
+    min-height: 8px;
+}
+
+.omen-light .omen-row-item {
+    background-color: #f8fafc;
+    border: 1px solid #e2e8f0;
+    border-radius: 10px;
+    padding: 10px 14px;
+    margin: 4px 0;
+}
+
+.omen-light .omen-core-tile {
+    background-color: #f8fafc;
+    border: 1px solid #e2e8f0;
+    border-radius: 10px;
+    padding: 10px 12px;
+}
+
+.omen-light .omen-thread-active {
+    color: #16a34a;
+    font-weight: 700;
+    font-size: 11px;
+}
+
+.omen-light .omen-thread-idle {
+    color: #94a3b8;
+    font-weight: 600;
+    font-size: 11px;
+}
+
+.omen-light .omen-pref-tag {
+    background-color: alpha(#d97706, 0.12);
+    border: 1px solid alpha(#d97706, 0.30);
+    color: #b45309;
+    border-radius: 6px;
+    padding: 1px 6px;
+    font-size: 10px;
+    font-weight: 700;
+}
+
+.omen-light toast {
+    background-color: #ffffff;
+    color: #0f172a;
+    border: 1px solid #cbd5e1;
+    border-radius: 10px;
+}
+
+/* =========================================================
+   SHARED ACCENTS (Dark & Light)
+   ========================================================= */
 button.omen-btn-primary {
     background: linear-gradient(135deg, #e4002b, #b80022);
     color: #ffffff;
@@ -145,44 +391,6 @@ button.omen-btn-fan-active {
     border: 1px solid #67e8f9;
 }
 
-button.omen-btn-secondary {
-    background-color: #1c2231;
-    color: #e2e8f0;
-    font-weight: 600;
-    border-radius: 10px;
-    padding: 9px 16px;
-    border: 1px solid #2e374d;
-}
-
-button.omen-btn-secondary:hover {
-    background-color: #252d40;
-}
-
-button.omen-mode-btn {
-    background-color: #141926;
-    border: 1px solid #262f44;
-    border-radius: 12px;
-    padding: 14px;
-    color: #cbd5e1;
-}
-
-button.omen-mode-btn:hover {
-    border-color: #495676;
-    background-color: #1a2030;
-}
-
-button.omen-mode-btn.active {
-    background-color: alpha(#e4002b, 0.18);
-    border: 2px solid #e4002b;
-    color: #ffffff;
-}
-
-progressbar trough {
-    background-color: #1e2433;
-    border-radius: 999px;
-    min-height: 8px;
-}
-
 progressbar progress {
     background: linear-gradient(90deg, #e4002b, #ff4d6d);
     border-radius: 999px;
@@ -197,29 +405,54 @@ progressbar progress {
     background: linear-gradient(90deg, #16a34a, #4ade80);
 }
 
-.omen-row-item {
-    background-color: #161b28;
-    border: 1px solid #22293a;
-    border-radius: 10px;
-    padding: 10px 14px;
-    margin: 4px 0;
+button.omen-tl-btn {
+    min-width: 18px;
+    min-height: 18px;
+    padding: 0;
+    margin: 0;
+    border-radius: 9999px;
+    border: 1px solid alpha(#000000, 0.22);
+    color: alpha(#000000, 0.0);
+    box-shadow: none;
 }
 
-windowcontrols button {
-    min-width: 28px;
-    min-height: 28px;
-    border-radius: 8px;
-    background-color: #1a2030;
-    color: #d8e0f0;
-    margin-left: 4px;
+button.omen-tl-btn:hover {
+    color: alpha(#000000, 0.85);
 }
 
-windowcontrols button:hover {
-    background-color: #263047;
-    color: #ffffff;
+button.omen-tl-min {
+    background-color: #febc2e;
 }
 
-windowcontrols button.close:hover {
-    background-color: #e4002b;
-    color: #ffffff;
+button.omen-tl-min:hover {
+    background-color: #f5a623;
+}
+
+button.omen-tl-max {
+    background-color: #28c840;
+}
+
+button.omen-tl-max:hover {
+    background-color: #1fb634;
+}
+
+button.omen-tl-close {
+    background-color: #ff5f57;
+}
+
+button.omen-tl-close:hover {
+    background-color: #ff3b30;
+}
+
+.omen-flowbox > flowboxchild {
+    padding: 0;
+    margin: 0;
+    background: transparent;
+    border: none;
+    outline: none;
+}
+
+.omen-flowbox > flowboxchild:hover,
+.omen-flowbox > flowboxchild:selected {
+    background: transparent;
 }

@@ -3,12 +3,12 @@
 A native **GTK4 + Libadwaita** Linux port of HP OMEN Gaming Hub designed for HP OMEN and Victus laptops (verified on **HP Victus 15-fb0xxx** / Ubuntu 26.04), without ads, deals, or bloat.
 
 ## Features
-- **One-Click Fan Boost**: Toggle `hp_wmi` fan control between **Auto (EC Curve)** and **Max Fan Speed (100%)** with an automatic BIOS watchdog keep-alive.
+- **One-Click Fan Boost & Gradual Spin-Down**: Toggle `hp_wmi` fan control between **Auto (EC Curve)** and **Max Fan Speed (100%)** with BIOS watchdog keep-alive and smooth ~9s spin-down.
 - **Performance Control**: Switch HP WMI thermal profiles (**Eco / Quiet**, **Cool**, **Balanced**, **Performance**), **CPU Turbo Boost**, and **AMD P-State EPP**.
-- **System Vitals**: Live telemetry and sparkline charts for CPU load/temp/clock, NVIDIA dGPU (`nvidia-smi`), AMD iGPU (`amdgpu`), Fan 1 & Fan 2 RPM, RAM, NVMe temp, and Battery.
-- **System Optimizer**: One-click Game Boost, Linux page-cache flush, GameMode integration, and process priority (`renice`) / termination controls.
-- **Network Booster**: Live RX/TX Mbps throughput chart, adapter stats, active connections, and ping latency tester.
-- **My Games**: Auto-detects Steam, Heroic, and `.desktop` games + custom games, with optional Performance Mode, Max Fan, and `gamemoderun` on launch.
+- **System Vitals**: Live telemetry and sparkline charts for CPU temp/load/clocks, **per-core & SMT thread Active/Idle monitor** (`★ PrefCore`), NVIDIA dGPU (`nvidia-smi`), AMD iGPU (`amdgpu`), Fan 1 & Fan 2 RPM, RAM, NVMe temp, and Battery.
+- **OMEN Keyboard Shortcut**: Auto-binds HP WMI `Launch2` / `Launch1` (plus interactive key detector in **Hardware & Setup**) to launch or focus the app.
+- **System-Synced Theme & Responsive UI**: Automatically syncs Light/Dark mode with Ubuntu, supports Left (macOS traffic-light) or Right window controls, and reflows cleanly across window sizes.
+- **System Optimizer, Network Booster & My Games**: One-click Game Boost, GameMode integration, process priority controls, live RX/TX Mbps & ping tester, and boosted Steam/Heroic/Custom game launcher.
 
 ## Quick Install
 
@@ -34,7 +34,8 @@ Open **OMEN Gaming Hub** from your desktop application menu or run:
 omen-gaming-hub
 ```
 
-## Build `.deb` Package Locally
+## Build `.deb` Package & Run Tests
 ```bash
 ./build_deb.sh
+python3 -m unittest discover -s tests -v
 ```

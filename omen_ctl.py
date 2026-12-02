@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3
 """Privileged hardware control helper for OMEN Gaming Hub (Linux).
 
 Invoked directly as root or via pkexec to write HP WMI / ACPI / cpufreq sysfs
@@ -61,6 +61,7 @@ def cmd_set_fan(mode: str) -> int:
     # hp-wmi convention: 0 = max fan speed, 2 = automatic EC control
     target = "0" if mode == "max" else "2"
     write_sysfs(pwm_enable, target)
+    print(f"Fan mode set to {'MAX (100%)' if mode == 'max' else 'Auto'}")
     return 0
 
 
@@ -83,6 +84,7 @@ def cmd_set_profile(profile: str) -> int:
             return 2
 
     write_sysfs(profile_path, profile)
+    print(f"Thermal profile set to {profile}")
     return 0
 
 
@@ -92,6 +94,7 @@ def cmd_set_cpu_boost(enabled: int) -> int:
         print("CPU boost sysfs node not found", file=sys.stderr)
         return 1
     write_sysfs(boost_path, "1" if enabled else "0")
+    print(f"CPU Turbo Boost {'enabled' if enabled else 'disabled'}")
     return 0
 
 
@@ -105,6 +108,7 @@ def cmd_set_epp(epp: str) -> int:
         return 1
     for p in paths:
         write_sysfs(Path(p), epp)
+    print(f"CPU EPP set to {epp}")
     return 0
 
 
@@ -118,12 +122,14 @@ def cmd_set_governor(gov: str) -> int:
         return 1
     for p in paths:
         write_sysfs(Path(p), gov)
+    print(f"CPU governor set to {gov}")
     return 0
 
 
 def cmd_optimize_ram() -> int:
     subprocess.run(["sync"], check=False)
     Path("/proc/sys/vm/drop_caches").write_text("1\n", encoding="utf-8")
+    print("Page cache freed")
     return 0
 
 

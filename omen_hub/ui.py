@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from collections import deque
@@ -13,7 +14,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Gsk", "4.0")
 gi.require_version("Graphene", "1.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, Gio, GLib, Graphene, Gsk, Gtk  # noqa: E402
+from gi.repository import Adw, Gdk, Gio, GLib, Graphene, Gsk, Gtk, Pango  # noqa: E402
 
 from omen_hub.games import (
     GameEntry,
@@ -23,11 +24,33 @@ from omen_hub.games import (
     remove_custom_game,
 )
 from omen_hub.hardware import HardwareManager, HardwareSnapshot
+from omen_hub.hotkey import get_hotkey_status, register_omen_hotkeys, unregister_omen_hotkeys
 from omen_hub.optimizer import NetworkMonitor, OptimizerManager
 
 APP_DIR = Path(__file__).resolve().parent.parent
 CSS_PATH = Path(__file__).resolve().parent / "style.css"
 INSTALL_SCRIPT = APP_DIR / "install.sh"
+SETTINGS_FILE = Path.home() / ".config/omen-hub-linux/settings.json"
+
+
+def _load_settings() -> dict[str, object]:
+    if not SETTINGS_FILE.exists():
+        return {"window_controls_side": "left"}
+    try:
+        data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return data
+    except (OSError, json.JSONDecodeError):
+        pass
+    return {"window_controls_side": "left"}
+
+
+def _save_settings(data: dict[str, object]) -> None:
+    try:
+        SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        SETTINGS_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    except OSError:
+        pass
 
 
 class SparklineChart(Gtk.Widget):
@@ -58,9 +81,13 @@ class SparklineChart(Gtk.Widget):
         if width <= 2.0 or height <= 2.0:
             return
 
-        # Subtle grid lines
+        # Subtle grid lines (adapts to dark/light system theme)
+        is_dark = Adw.StyleManager.get_default().get_dark()
         grid_rgba = Gdk.RGBA()
-        grid_rgba.red, grid_rgba.green, grid_rgba.blue, grid_rgba.alpha = 1.0, 1.0, 1.0, 0.06
+        if is_dark:
+            grid_rgba.red, grid_rgba.green, grid_rgba.blue, grid_rgba.alpha = 1.0, 1.0, 1.0, 0.06
+        else:
+            grid_rgba.red, grid_rgba.green, grid_rgba.blue, grid_rgba.alpha = 0.06, 0.09, 0.16, 0.08
         for frac in (0.25, 0.5, 0.75):
             rect = Graphene.Rect().init(0.0, height * frac, width, 1.0)
             snapshot.append_color(grid_rgba, rect)
@@ -111,6 +138,7 @@ class OmenHubWindow(Adw.ApplicationWindow):
     def __init__(self, app: Adw.Application) -> None:
         super().__init__(application=app, title="OMEN Gaming Hub")
         self.set_default_size(1160, 760)
+        self.set_size_request(680, 500)
         self.add_css_class("omen-window")
 
         self.hw = HardwareManager()
@@ -119,6 +147,9 @@ class OmenHubWindow(Adw.ApplicationWindow):
 
         self._latest_snap: HardwareSnapshot | None = None
         self._max_fan_keepalive = True
+        self._gradual_spindown = True
+        self._fan_ramp_token = 0
+        self._fan_ramping = False
         self._desired_fan_mode: str | None = None
         self._last_keepalive_ts = 0.0
         self._syncing_controls = False
@@ -128,6 +159,11 @@ class OmenHubWindow(Adw.ApplicationWindow):
 
         self._mode_buttons: dict[str, Gtk.Button] = {}
         self._epp_buttons: dict[str, Gtk.Button] = {}
+        self._thread_widgets: dict[int, tuple[Gtk.Label, Gtk.Label]] = {}
+        self._settings = _load_settings()
+        self._controls_side = str(self._settings.get("window_controls_side", "left"))
+        if self._controls_side not in ("left", "right"):
+            self._controls_side = "left"
 
         self._toast_overlay = Adw.ToastOverlay()
         self.set_content(self._toast_overlay)
@@ -160,6 +196,7 @@ class OmenHubWindow(Adw.ApplicationWindow):
         self._stack.add_named(self._build_games_page(), "games")
         self._stack.add_named(self._build_setup_page(), "setup")
 
+        self._apply_controls_side(self._controls_side, save=False)
         self._nav_list.select_row(self._nav_list.get_row_at_index(0))
 
         # Start live telemetry timers
@@ -173,18 +210,72 @@ class OmenHubWindow(Adw.ApplicationWindow):
         GLib.timeout_add(3500, self._on_proc_timer)
 
     def _toast(self, message: str) -> None:
-        self._toast_overlay.add_toast(Adw.Toast.new(message))
+        text = (message or "").strip()
+        if not text:
+            return
+        toast = Adw.Toast.new(text)
+        toast.set_timeout(3)
+        self._toast_overlay.add_toast(toast)
 
     # ------------------------------------------------------------------
     # Sidebar & Topbar
     # ------------------------------------------------------------------
+    def _build_traffic_lights(self, order: tuple[str, ...]) -> Gtk.Box:
+        tl_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, valign=Gtk.Align.CENTER)
+        specs = {
+            "minimize": ("window-minimize-symbolic", "omen-tl-min", "Minimize", lambda _b: self.minimize()),
+            "maximize": (
+                "window-maximize-symbolic",
+                "omen-tl-max",
+                "Maximize",
+                lambda _b: self.unmaximize() if self.is_maximized() else self.maximize(),
+            ),
+            "close": ("window-close-symbolic", "omen-tl-close", "Close", lambda _b: self.close()),
+        }
+        for key in order:
+            icon_name, css_cls, tooltip, cb = specs[key]
+            btn = Gtk.Button(valign=Gtk.Align.CENTER, halign=Gtk.Align.CENTER)
+            btn.set_size_request(18, 18)
+            btn.set_tooltip_text(tooltip)
+            btn.add_css_class("omen-tl-btn")
+            btn.add_css_class(css_cls)
+            img = Gtk.Image.new_from_icon_name(icon_name)
+            img.set_pixel_size(10)
+            btn.set_child(img)
+            btn.connect("clicked", cb)
+            tl_box.append(btn)
+        return tl_box
+
+    def _apply_controls_side(self, side: str, save: bool = True) -> None:
+        if side not in ("left", "right"):
+            return
+        self._controls_side = side
+        is_left = side == "left"
+        self._left_tl_box.set_visible(is_left)
+        self._right_tl_box.set_visible(not is_left)
+        if hasattr(self, "_ctrl_left_btn") and hasattr(self, "_ctrl_right_btn"):
+            if is_left:
+                self._ctrl_left_btn.add_css_class("active")
+                self._ctrl_right_btn.remove_css_class("active")
+            else:
+                self._ctrl_right_btn.add_css_class("active")
+                self._ctrl_left_btn.remove_css_class("active")
+        if save:
+            self._settings["window_controls_side"] = side
+            _save_settings(self._settings)
+
     def _build_sidebar(self) -> Gtk.Widget:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        box.set_size_request(236, -1)
+        box.set_size_request(214, -1)
         box.add_css_class("omen-sidebar")
 
         brand = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         brand.add_css_class("omen-brand-box")
+
+        self._left_tl_box = self._build_traffic_lights(("close", "minimize", "maximize"))
+        self._left_tl_box.set_margin_bottom(12)
+        brand.append(self._left_tl_box)
+
         title = Gtk.Label(label="OMEN GAMING HUB", xalign=0)
         title.add_css_class("omen-brand-title")
         sub = Gtk.Label(label="Linux Native Edition", xalign=0)
@@ -235,32 +326,57 @@ class OmenHubWindow(Adw.ApplicationWindow):
         box.append(footer)
         return box
 
+    @staticmethod
+    def _make_scroll() -> Gtk.ScrolledWindow:
+        scroll = Gtk.ScrolledWindow(vexpand=True, hexpand=True)
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        return scroll
+
+    @staticmethod
+    def _make_flowbox(min_cols: int, max_cols: int, col_gap: int = 12, row_gap: int = 12) -> Gtk.FlowBox:
+        fb = Gtk.FlowBox()
+        fb.set_selection_mode(Gtk.SelectionMode.NONE)
+        fb.set_homogeneous(True)
+        fb.set_min_children_per_line(min_cols)
+        fb.set_max_children_per_line(max_cols)
+        fb.set_column_spacing(col_gap)
+        fb.set_row_spacing(row_gap)
+        fb.set_valign(Gtk.Align.START)
+        fb.set_hexpand(True)
+        fb.add_css_class("omen-flowbox")
+        return fb
+
     def _build_topbar(self) -> Gtk.Widget:
         handle = Gtk.WindowHandle()
         bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
         bar.add_css_class("omen-topbar")
 
         self._page_title_lbl = Gtk.Label(label="System Vitals", xalign=0, hexpand=True)
+        self._page_title_lbl.set_ellipsize(Pango.EllipsizeMode.END)
         self._page_title_lbl.add_css_class("omen-page-title")
         bar.append(self._page_title_lbl)
 
+        right_wrap = Adw.WrapBox(child_spacing=8, line_spacing=6, valign=Gtk.Align.CENTER)
+        right_wrap.set_align(1.0)
+
         self._top_profile_badge = Gtk.Label(label="PROFILE: BALANCED")
         self._top_profile_badge.add_css_class("omen-badge")
-        bar.append(self._top_profile_badge)
+        right_wrap.append(self._top_profile_badge)
 
         self._top_fan_badge = Gtk.Label(label="FANS: -- RPM")
         self._top_fan_badge.add_css_class("omen-badge")
-        bar.append(self._top_fan_badge)
+        right_wrap.append(self._top_fan_badge)
 
         self._top_max_fan_btn = Gtk.Button(label="MAX FAN BOOST")
         self._top_max_fan_btn.add_css_class("omen-btn-primary")
         self._top_max_fan_btn.connect("clicked", self._on_toggle_max_fan_clicked)
-        bar.append(self._top_max_fan_btn)
+        right_wrap.append(self._top_max_fan_btn)
 
-        win_controls = Gtk.WindowControls(side=Gtk.PackType.END)
-        win_controls.set_decoration_layout(":minimize,maximize,close")
-        win_controls.set_margin_start(6)
-        bar.append(win_controls)
+        bar.append(right_wrap)
+
+        self._right_tl_box = self._build_traffic_lights(("minimize", "maximize", "close"))
+        self._right_tl_box.set_margin_start(6)
+        bar.append(self._right_tl_box)
 
         handle.set_child(bar)
         return handle
@@ -277,7 +393,7 @@ class OmenHubWindow(Adw.ApplicationWindow):
     # Page 1: System Vitals
     # ------------------------------------------------------------------
     def _build_vitals_page(self) -> Gtk.Widget:
-        scroll = Gtk.ScrolledWindow(vexpand=True, hexpand=True)
+        scroll = self._make_scroll()
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
         root.set_margin_top(18)
         root.set_margin_bottom(18)
@@ -285,42 +401,24 @@ class OmenHubWindow(Adw.ApplicationWindow):
         root.set_margin_end(20)
         scroll.set_child(root)
 
-        grid = Gtk.Grid(column_spacing=14, row_spacing=14, column_homogeneous=True)
-        root.append(grid)
+        cards_flow = self._make_flowbox(1, 2, col_gap=14, row_gap=14)
+        root.append(cards_flow)
 
         # CPU Card
         cpu_card, self._cpu_big_lbl, self._cpu_sub_lbl = self._make_metric_card(
-            "CPU", "-- %", "Temp: -- °C | Clock: -- MHz"
+            "CPU", "-- °C  (--%)", "Load: --% | Clock: -- MHz"
         )
         self._cpu_chart = SparklineChart(max_value=100.0, color_rgb=(0.894, 0.0, 0.169))
         cpu_card.append(self._cpu_chart)
-        grid.attach(cpu_card, 0, 0, 1, 1)
+        cards_flow.append(cpu_card)
 
         # NVIDIA dGPU Card
         dgpu_card, self._dgpu_big_lbl, self._dgpu_sub_lbl = self._make_metric_card(
-            "NVIDIA GPU", "-- °C", "Util: -- % | Power: -- W"
+            "NVIDIA GPU", "-- °C  (--%)", "Util: --% | Power: -- W"
         )
         self._dgpu_chart = SparklineChart(max_value=100.0, color_rgb=(0.133, 0.773, 0.369))
         dgpu_card.append(self._dgpu_chart)
-        grid.attach(dgpu_card, 1, 0, 1, 1)
-
-        # Fans Card (with inline push button!)
-        fan_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        fan_card.add_css_class("omen-card-accent")
-        ftitle = Gtk.Label(label="COOLING FANS (HP WMI)", xalign=0)
-        ftitle.add_css_class("omen-card-title")
-        self._fan_big_lbl = Gtk.Label(label="-- / -- RPM", xalign=0)
-        self._fan_big_lbl.add_css_class("omen-metric-big")
-        self._fan_sub_lbl = Gtk.Label(label="Mode: Auto (EC Controlled)", xalign=0)
-        self._fan_sub_lbl.add_css_class("omen-metric-sub")
-        self._vitals_fan_btn = Gtk.Button(label="Push to Spin Fans Max")
-        self._vitals_fan_btn.add_css_class("omen-btn-primary")
-        self._vitals_fan_btn.connect("clicked", self._on_toggle_max_fan_clicked)
-        fan_card.append(ftitle)
-        fan_card.append(self._fan_big_lbl)
-        fan_card.append(self._fan_sub_lbl)
-        fan_card.append(self._vitals_fan_btn)
-        grid.attach(fan_card, 0, 1, 1, 1)
+        cards_flow.append(dgpu_card)
 
         # AMD iGPU Card
         igpu_card, self._igpu_big_lbl, self._igpu_sub_lbl = self._make_metric_card(
@@ -329,7 +427,16 @@ class OmenHubWindow(Adw.ApplicationWindow):
         self._igpu_bar = Gtk.ProgressBar()
         self._igpu_bar.add_css_class("omen-bar-cool")
         igpu_card.append(self._igpu_bar)
-        grid.attach(igpu_card, 1, 1, 1, 1)
+        cards_flow.append(igpu_card)
+
+        # Cooling Fans Telemetry Card
+        fan_card, self._fan_big_lbl, self._fan_sub_lbl = self._make_metric_card(
+            "COOLING FANS", "-- / -- RPM", "Mode: Auto (EC Controlled)"
+        )
+        self._fan_bar = Gtk.ProgressBar()
+        self._fan_bar.add_css_class("omen-bar-cool")
+        fan_card.append(self._fan_bar)
+        cards_flow.append(fan_card)
 
         # Memory Card
         ram_card, self._ram_big_lbl, self._ram_sub_lbl = self._make_metric_card(
@@ -337,7 +444,7 @@ class OmenHubWindow(Adw.ApplicationWindow):
         )
         self._ram_bar = Gtk.ProgressBar()
         ram_card.append(self._ram_bar)
-        grid.attach(ram_card, 0, 2, 1, 1)
+        cards_flow.append(ram_card)
 
         # Storage & Battery Card
         misc_card, self._misc_big_lbl, self._misc_sub_lbl = self._make_metric_card(
@@ -346,17 +453,35 @@ class OmenHubWindow(Adw.ApplicationWindow):
         self._bat_bar = Gtk.ProgressBar()
         self._bat_bar.add_css_class("omen-bar-green")
         misc_card.append(self._bat_bar)
-        grid.attach(misc_card, 1, 2, 1, 1)
+        cards_flow.append(misc_card)
+
+        # CPU Cores & Threads Card
+        threads_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        threads_card.add_css_class("omen-card")
+        t_hdr = Adw.WrapBox(child_spacing=8, line_spacing=6)
+        t_title = Gtk.Label(label="CPU CORES & THREADS", xalign=0, hexpand=True)
+        t_title.add_css_class("omen-card-title")
+        self._threads_summary_lbl = Gtk.Label(label="Detecting cores...", xalign=0)
+        self._threads_summary_lbl.add_css_class("omen-badge")
+        t_hdr.append(t_title)
+        t_hdr.append(self._threads_summary_lbl)
+        threads_card.append(t_hdr)
+
+        self._threads_grid = self._make_flowbox(1, 3, col_gap=10, row_gap=10)
+        threads_card.append(self._threads_grid)
+        root.append(threads_card)
 
         return scroll
 
     @staticmethod
     def _make_metric_card(title: str, big: str, sub: str) -> tuple[Gtk.Box, Gtk.Label, Gtk.Label]:
         card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        card.set_size_request(240, -1)
+        card.set_hexpand(True)
         card.add_css_class("omen-card")
         t_lbl = Gtk.Label(label=title, xalign=0)
         t_lbl.add_css_class("omen-card-title")
-        b_lbl = Gtk.Label(label=big, xalign=0)
+        b_lbl = Gtk.Label(label=big, xalign=0, wrap=True)
         b_lbl.add_css_class("omen-metric-big")
         s_lbl = Gtk.Label(label=sub, xalign=0, wrap=True)
         s_lbl.add_css_class("omen-metric-sub")
@@ -369,7 +494,7 @@ class OmenHubWindow(Adw.ApplicationWindow):
     # Page 2: Performance & Fan Control
     # ------------------------------------------------------------------
     def _build_performance_page(self) -> Gtk.Widget:
-        scroll = Gtk.ScrolledWindow(vexpand=True, hexpand=True)
+        scroll = self._make_scroll()
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
         root.set_margin_top(18)
         root.set_margin_bottom(18)
@@ -380,19 +505,20 @@ class OmenHubWindow(Adw.ApplicationWindow):
         # Thermal / Performance Modes
         mode_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         mode_card.add_css_class("omen-card")
-        m_title = Gtk.Label(label="PERFORMANCE CONTROL (HP WMI THERMAL PROFILE)", xalign=0)
+        m_title = Gtk.Label(label="PERFORMANCE CONTROL (HP WMI THERMAL PROFILE)", xalign=0, wrap=True)
         m_title.add_css_class("omen-card-title")
         mode_card.append(m_title)
 
-        mode_grid = Gtk.Grid(column_spacing=10, row_spacing=10, column_homogeneous=True)
+        mode_grid = self._make_flowbox(1, 2, col_gap=10, row_gap=10)
         modes = [
             ("quiet", "Eco / Quiet", "Low noise & battery life"),
             ("cool", "Cool", "Lower surface temps & early fans"),
             ("balanced", "Balanced", "Smart dynamic CPU/GPU power"),
             ("performance", "Performance", "Maximum TDP & boost clocks"),
         ]
-        for idx, (key, title, desc) in enumerate(modes):
+        for key, title, desc in modes:
             btn = Gtk.Button()
+            btn.set_size_request(190, -1)
             btn.add_css_class("omen-mode-btn")
             vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
             lbl_t = Gtk.Label(label=title, xalign=0)
@@ -404,7 +530,7 @@ class OmenHubWindow(Adw.ApplicationWindow):
             btn.set_child(vbox)
             btn.connect("clicked", lambda _b, k=key: self._apply_profile(k))
             self._mode_buttons[key] = btn
-            mode_grid.attach(btn, idx % 2, idx // 2, 1, 1)
+            mode_grid.append(btn)
 
         mode_card.append(mode_grid)
         root.append(mode_card)
@@ -416,17 +542,23 @@ class OmenHubWindow(Adw.ApplicationWindow):
         f_title.add_css_class("omen-card-title")
         fan_card.append(f_title)
 
-        self._perf_fan_status = Gtk.Label(label="Fan 1: -- RPM   |   Fan 2: -- RPM   |   Mode: AUTO", xalign=0)
+        self._perf_fan_status = Gtk.Label(
+            label="Fan 1: -- RPM   |   Fan 2: -- RPM   |   Mode: AUTO",
+            xalign=0,
+            wrap=True,
+        )
         self._perf_fan_status.add_css_class("omen-metric-sub")
         fan_card.append(self._perf_fan_status)
 
-        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        btn_row = self._make_flowbox(1, 2, col_gap=12, row_gap=10)
         self._btn_fan_auto = Gtk.Button(label="AUTO (EC Fan Curve)")
+        self._btn_fan_auto.set_size_request(190, -1)
         self._btn_fan_auto.add_css_class("omen-btn-secondary")
         self._btn_fan_auto.set_hexpand(True)
         self._btn_fan_auto.connect("clicked", lambda _b: self._apply_fan_mode("auto"))
 
         self._btn_fan_max = Gtk.Button(label="MAX FAN SPEED (100% BOOST)")
+        self._btn_fan_max.set_size_request(190, -1)
         self._btn_fan_max.add_css_class("omen-btn-primary")
         self._btn_fan_max.set_hexpand(True)
         self._btn_fan_max.connect("clicked", lambda _b: self._apply_fan_mode("max"))
@@ -448,6 +580,20 @@ class OmenHubWindow(Adw.ApplicationWindow):
         ka_row.append(ka_lbl)
         ka_row.append(self._keepalive_switch)
         fan_card.append(ka_row)
+
+        sd_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        sd_lbl = Gtk.Label(
+            label="Gradual Fan Spin-Down (gently steps down fan speed over ~9s instead of stopping abruptly when turning Max Fan off)",
+            xalign=0,
+            hexpand=True,
+            wrap=True,
+        )
+        sd_lbl.add_css_class("omen-metric-sub")
+        self._spindown_switch = Gtk.Switch(active=True, valign=Gtk.Align.CENTER)
+        self._spindown_switch.connect("notify::active", self._on_spindown_toggled)
+        sd_row.append(sd_lbl)
+        sd_row.append(self._spindown_switch)
+        fan_card.append(sd_row)
         root.append(fan_card)
 
         # CPU Tuning Card
@@ -469,7 +615,7 @@ class OmenHubWindow(Adw.ApplicationWindow):
         epp_lbl.add_css_class("omen-metric-sub")
         cpu_card.append(epp_lbl)
 
-        epp_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        epp_box = self._make_flowbox(2, 4, col_gap=8, row_gap=8)
         for key, text in [
             ("power", "Power Saver"),
             ("balance_power", "Balanced Power"),
@@ -477,6 +623,7 @@ class OmenHubWindow(Adw.ApplicationWindow):
             ("performance", "Max Perf"),
         ]:
             b = Gtk.Button(label=text, hexpand=True)
+            b.set_size_request(115, -1)
             b.add_css_class("omen-mode-btn")
             b.connect("clicked", lambda _btn, k=key: self._apply_epp(k))
             self._epp_buttons[key] = b
@@ -490,7 +637,7 @@ class OmenHubWindow(Adw.ApplicationWindow):
     # Page 3: Optimizer
     # ------------------------------------------------------------------
     def _build_optimizer_page(self) -> Gtk.Widget:
-        scroll = Gtk.ScrolledWindow(vexpand=True, hexpand=True)
+        scroll = self._make_scroll()
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
         root.set_margin_top(18)
         root.set_margin_bottom(18)
@@ -500,7 +647,7 @@ class OmenHubWindow(Adw.ApplicationWindow):
 
         top_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         top_card.add_css_class("omen-card-accent")
-        t_lbl = Gtk.Label(label="SYSTEM OPTIMIZER & GAME BOOSTER", xalign=0)
+        t_lbl = Gtk.Label(label="SYSTEM OPTIMIZER & GAME BOOSTER", xalign=0, wrap=True)
         t_lbl.add_css_class("omen-card-title")
         top_card.append(t_lbl)
 
@@ -512,7 +659,7 @@ class OmenHubWindow(Adw.ApplicationWindow):
         desc.add_css_class("omen-metric-sub")
         top_card.append(desc)
 
-        actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        actions = Adw.WrapBox(child_spacing=10, line_spacing=8)
         boost_now_btn = Gtk.Button(label="ONE-CLICK GAME BOOST")
         boost_now_btn.add_css_class("omen-btn-primary")
         boost_now_btn.connect("clicked", self._on_one_click_boost)
@@ -526,7 +673,6 @@ class OmenHubWindow(Adw.ApplicationWindow):
 
         actions.append(boost_now_btn)
         actions.append(ram_btn)
-        actions.append(Gtk.Box(hexpand=True))
         actions.append(self._gamemode_badge)
         top_card.append(actions)
         root.append(top_card)
@@ -553,7 +699,7 @@ class OmenHubWindow(Adw.ApplicationWindow):
     # Page 4: Network Booster
     # ------------------------------------------------------------------
     def _build_network_page(self) -> Gtk.Widget:
-        scroll = Gtk.ScrolledWindow(vexpand=True, hexpand=True)
+        scroll = self._make_scroll()
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
         root.set_margin_top(18)
         root.set_margin_bottom(18)
@@ -565,17 +711,17 @@ class OmenHubWindow(Adw.ApplicationWindow):
         chart_card.add_css_class("omen-card")
         c_title = Gtk.Label(label="LIVE NETWORK THROUGHPUT", xalign=0)
         c_title.add_css_class("omen-card-title")
-        self._net_big_lbl = Gtk.Label(label="RX: 0.00 Mbps  |  TX: 0.00 Mbps", xalign=0)
+        self._net_big_lbl = Gtk.Label(label="RX: 0.00 Mbps  |  TX: 0.00 Mbps", xalign=0, wrap=True)
         self._net_big_lbl.add_css_class("omen-metric-big")
         self._net_chart = SparklineChart(max_value=50.0, color_rgb=(0.0, 0.784, 1.0), auto_scale=True)
 
-        ping_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        ping_row = Adw.WrapBox(child_spacing=10, line_spacing=8)
         self._ping_entry = Gtk.Entry(text="1.1.1.1")
-        self._ping_entry.set_width_chars(18)
+        self._ping_entry.set_width_chars(16)
         ping_btn = Gtk.Button(label="Test Ping")
         ping_btn.add_css_class("omen-btn-secondary")
         ping_btn.connect("clicked", self._on_ping_clicked)
-        self._ping_result_lbl = Gtk.Label(label="Latency: -- ms", xalign=0, hexpand=True)
+        self._ping_result_lbl = Gtk.Label(label="Latency: -- ms", xalign=0)
         self._ping_result_lbl.add_css_class("omen-badge")
         ping_row.append(self._ping_entry)
         ping_row.append(ping_btn)
@@ -611,7 +757,7 @@ class OmenHubWindow(Adw.ApplicationWindow):
     # Page 5: My Games
     # ------------------------------------------------------------------
     def _build_games_page(self) -> Gtk.Widget:
-        scroll = Gtk.ScrolledWindow(vexpand=True, hexpand=True)
+        scroll = self._make_scroll()
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
         root.set_margin_top(18)
         root.set_margin_bottom(18)
@@ -636,7 +782,7 @@ class OmenHubWindow(Adw.ApplicationWindow):
         top_row.append(add_btn)
         bar.append(top_row)
 
-        opts = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=18)
+        opts = Adw.WrapBox(child_spacing=16, line_spacing=6)
         self._chk_launch_perf = Gtk.CheckButton(label="Performance Mode on Launch", active=True)
         self._chk_launch_fan = Gtk.CheckButton(label="Max Fan on Launch", active=False)
         self._chk_launch_gamemode = Gtk.CheckButton(label="Wrap with gamemoderun", active=True)
@@ -655,7 +801,7 @@ class OmenHubWindow(Adw.ApplicationWindow):
     # Page 6: Hardware & Setup
     # ------------------------------------------------------------------
     def _build_setup_page(self) -> Gtk.Widget:
-        scroll = Gtk.ScrolledWindow(vexpand=True, hexpand=True)
+        scroll = self._make_scroll()
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
         root.set_margin_top(18)
         root.set_margin_bottom(18)
@@ -665,7 +811,7 @@ class OmenHubWindow(Adw.ApplicationWindow):
 
         polkit_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         polkit_card.add_css_class("omen-card-accent")
-        pt = Gtk.Label(label="PASSWORDLESS HARDWARE CONTROL (POLKIT SETUP)", xalign=0)
+        pt = Gtk.Label(label="PASSWORDLESS HARDWARE CONTROL (POLKIT SETUP)", xalign=0, wrap=True)
         pt.add_css_class("omen-card-title")
         polkit_card.append(pt)
 
@@ -680,6 +826,65 @@ class OmenHubWindow(Adw.ApplicationWindow):
         polkit_card.append(self._polkit_btn)
         root.append(polkit_card)
 
+        hotkey_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        hotkey_card.add_css_class("omen-card")
+        ht = Gtk.Label(label="KEYBOARD OMEN BUTTON SHORTCUT", xalign=0, wrap=True)
+        ht.add_css_class("omen-card-title")
+        hotkey_card.append(ht)
+
+        self._hotkey_status_lbl = Gtk.Label(xalign=0, wrap=True)
+        self._hotkey_status_lbl.add_css_class("omen-metric-sub")
+        hotkey_card.append(self._hotkey_status_lbl)
+
+        hk_btns = Adw.WrapBox(child_spacing=8, line_spacing=8)
+        bind_btn = Gtk.Button(label="Bind OMEN Key (Launch2 / Launch1)")
+        bind_btn.add_css_class("omen-btn-primary")
+        bind_btn.connect("clicked", self._on_bind_omen_hotkey)
+
+        detect_btn = Gtk.Button(label="Detect & Bind Key...")
+        detect_btn.add_css_class("omen-btn-secondary")
+        detect_btn.connect("clicked", self._on_detect_hotkey_clicked)
+
+        clear_btn = Gtk.Button(label="Remove")
+        clear_btn.add_css_class("omen-btn-secondary")
+        clear_btn.connect("clicked", self._on_clear_omen_hotkey)
+
+        hk_btns.append(bind_btn)
+        hk_btns.append(detect_btn)
+        hk_btns.append(clear_btn)
+        hotkey_card.append(hk_btns)
+        root.append(hotkey_card)
+
+        ui_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        ui_card.add_css_class("omen-card")
+        ut = Gtk.Label(label="WINDOW CONTROLS & APPEARANCE", xalign=0, wrap=True)
+        ut.add_css_class("omen-card-title")
+        ui_card.append(ut)
+
+        u_desc = Gtk.Label(
+            label="Choose where the circular Close / Minimize / Maximize buttons appear (theme Light/Dark syncs automatically with Ubuntu).",
+            xalign=0,
+            wrap=True,
+        )
+        u_desc.add_css_class("omen-metric-sub")
+        ui_card.append(u_desc)
+
+        ctrl_box = self._make_flowbox(1, 2, col_gap=10, row_gap=10)
+        self._ctrl_left_btn = Gtk.Button(label="Left (macOS Style)", hexpand=True)
+        self._ctrl_left_btn.set_size_request(160, -1)
+        self._ctrl_left_btn.add_css_class("omen-mode-btn")
+        self._ctrl_left_btn.connect("clicked", lambda _b: self._apply_controls_side("left"))
+
+        self._ctrl_right_btn = Gtk.Button(label="Right (Standard)", hexpand=True)
+        self._ctrl_right_btn.set_size_request(160, -1)
+        self._ctrl_right_btn.add_css_class("omen-mode-btn")
+        self._ctrl_right_btn.connect("clicked", lambda _b: self._apply_controls_side("right"))
+
+        ctrl_box.append(self._ctrl_left_btn)
+        ctrl_box.append(self._ctrl_right_btn)
+        ui_card.append(ctrl_box)
+        root.append(ui_card)
+
         info_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         info_card.add_css_class("omen-card")
         it = Gtk.Label(label="DETECTED HARDWARE", xalign=0)
@@ -691,6 +896,7 @@ class OmenHubWindow(Adw.ApplicationWindow):
         root.append(info_card)
 
         self._update_polkit_ui()
+        self._update_hotkey_ui()
         return scroll
 
     def _update_polkit_ui(self) -> None:
@@ -705,6 +911,22 @@ class OmenHubWindow(Adw.ApplicationWindow):
                 "Optional: Click below (or run `sudo ./install.sh`) once so pushing Max Fan / Performance buttons never asks for your password."
             )
             self._polkit_btn.set_sensitive(True)
+
+    def _update_hotkey_ui(self) -> None:
+        info = get_hotkey_status()
+        if not info.get("supported"):
+            self._hotkey_status_lbl.set_text("GNOME gsettings not detected on this session.")
+            return
+        bindings = info.get("bindings", [])
+        if bindings:
+            names = ", ".join(b for _, b, _ in bindings)  # type: ignore[misc]
+            self._hotkey_status_lbl.set_text(
+                f"Active: Pressing {names} launches or focuses OMEN Gaming Hub."
+            )
+        else:
+            self._hotkey_status_lbl.set_text(
+                "Not bound yet. Click 'Bind OMEN Key' (binds HP WMI Launch2 & Launch1) or use 'Detect & Bind Key...' to press your laptop's OMEN button."
+            )
 
     # ------------------------------------------------------------------
     # Timers & Async Refresh
@@ -746,26 +968,29 @@ class OmenHubWindow(Adw.ApplicationWindow):
         self._top_fan_badge.set_text(f"FANS: {f1} / {f2} RPM")
 
         is_max = snap.fan_mode == "max"
-        if is_max:
+        if self._fan_ramping:
+            self._top_max_fan_btn.set_label("COOLING DOWN...")
+            self._top_max_fan_btn.remove_css_class("omen-btn-primary")
+            self._top_max_fan_btn.add_css_class("omen-btn-fan-active")
+        elif is_max:
             self._top_max_fan_btn.set_label("MAX FAN: ON (Click for Auto)")
             self._top_max_fan_btn.remove_css_class("omen-btn-primary")
             self._top_max_fan_btn.add_css_class("omen-btn-fan-active")
-            self._vitals_fan_btn.set_label("MAX FAN ACTIVE - Click for Auto")
-            self._vitals_fan_btn.remove_css_class("omen-btn-primary")
-            self._vitals_fan_btn.add_css_class("omen-btn-fan-active")
         else:
             self._top_max_fan_btn.set_label("MAX FAN BOOST")
             self._top_max_fan_btn.remove_css_class("omen-btn-fan-active")
             self._top_max_fan_btn.add_css_class("omen-btn-primary")
-            self._vitals_fan_btn.set_label("Push to Spin Fans Max")
-            self._vitals_fan_btn.remove_css_class("omen-btn-fan-active")
-            self._vitals_fan_btn.add_css_class("omen-btn-primary")
 
         # Vitals cards
-        self._cpu_big_lbl.set_text(f"{snap.cpu_usage_pct:.0f}%")
-        c_temp = f"{snap.cpu_temp_c:.1f} °C" if snap.cpu_temp_c is not None else "-- °C"
-        c_freq = f"{snap.cpu_freq_mhz:.0f} MHz" if snap.cpu_freq_mhz is not None else "-- MHz"
-        self._cpu_sub_lbl.set_text(f"Temp: {c_temp}  |  Avg Clock: {c_freq}  |  EPP: {snap.cpu_epp or '--'}")
+        c_temp = f"{snap.cpu_temp_c:.0f} °C" if snap.cpu_temp_c is not None else "-- °C"
+        self._cpu_big_lbl.set_text(f"{c_temp}  ({snap.cpu_usage_pct:.0f}%)")
+        c_avg = f"{snap.cpu_freq_mhz / 1000.0:.2f}" if snap.cpu_freq_mhz is not None else "--"
+        c_peak = f"{snap.cpu_peak_freq_mhz / 1000.0:.2f}" if snap.cpu_peak_freq_mhz is not None else "--"
+        epp_short = (snap.cpu_epp or "--").replace("balance_performance", "bal_perf").replace("balance_power", "bal_power")
+        self._cpu_sub_lbl.set_text(
+            f"Load: {snap.cpu_usage_pct:.0f}% (Peak: {snap.cpu_peak_core_pct:.0f}%)  |  "
+            f"Clock: {c_avg}/{c_peak} GHz  |  EPP: {epp_short}"
+        )
         self._cpu_chart.push(snap.cpu_usage_pct)
 
         if snap.dgpu_name:
@@ -788,8 +1013,10 @@ class OmenHubWindow(Adw.ApplicationWindow):
         # Fans
         self._fan_big_lbl.set_text(f"{f1} / {f2} RPM")
         mode_text = "MAX SPEED (100%)" if is_max else "Auto (EC Thermal Curve)"
-        self._fan_sub_lbl.set_text(f"Fan Mode: {mode_text}  |  pwm1_enable={snap.pwm1_enable}")
+        self._fan_sub_lbl.set_text(f"Fan 1 / Fan 2  |  Mode: {mode_text}")
         self._perf_fan_status.set_text(f"Fan 1: {f1} RPM   |   Fan 2: {f2} RPM   |   Mode: {mode_text}")
+        max_rpm = max(snap.fan1_rpm or 0, snap.fan2_rpm or 0)
+        self._fan_bar.set_fraction(min(1.0, max_rpm / 5800.0))
 
         # iGPU
         it = f"{snap.igpu_temp_c:.0f} °C" if snap.igpu_temp_c is not None else "-- °C"
@@ -809,11 +1036,13 @@ class OmenHubWindow(Adw.ApplicationWindow):
         nvme_t = f"{snap.nvme_temp_c:.1f} °C" if snap.nvme_temp_c is not None else "-- °C"
         bat_p = f"{snap.battery_pct}%" if snap.battery_pct is not None else "--%"
         ac_s = "Plugged In" if snap.ac_online else "On Battery"
-        pw_s = f"{snap.battery_power_w:.1f} W" if snap.battery_power_w is not None else "-- W"
+        bat_detail = f"{snap.battery_status or '--'}"
+        if snap.battery_power_w is not None:
+            bat_detail += f", {snap.battery_power_w:.1f} W"
+        elif snap.battery_cycles is not None:
+            bat_detail += f", {snap.battery_cycles} cycles"
         self._misc_big_lbl.set_text(f"NVMe: {nvme_t}")
-        self._misc_sub_lbl.set_text(
-            f"Battery: {bat_p} ({snap.battery_status or '--'}, {pw_s}) | AC: {ac_s}"
-        )
+        self._misc_sub_lbl.set_text(f"Battery: {bat_p} ({bat_detail}) | AC: {ac_s}")
         if snap.battery_pct is not None:
             self._bat_bar.set_fraction(min(1.0, snap.battery_pct / 100.0))
 
@@ -836,15 +1065,85 @@ class OmenHubWindow(Adw.ApplicationWindow):
         self._syncing_controls = False
 
         # Optimizer badge & Setup info
+        self._sync_cpu_threads_ui(snap)
         self._gamemode_badge.set_text(f"GameMode: {gm_status}")
         self._hw_info_lbl.set_text(
             f"Model: {snap.product_name} ({snap.board_name})\n"
-            f"CPU: {snap.cpu_model}\n"
+            f"CPU: {snap.cpu_model} ({snap.cpu_topology_desc})\n"
             f"dGPU: {snap.dgpu_name or 'N/A'}\n"
             f"Available HP Thermal Profiles: {', '.join(snap.platform_profile_choices) or 'N/A'}\n"
             f"CPU Governor: {snap.cpu_governor} | EPP Choices: {', '.join(snap.cpu_epp_choices)}"
         )
         return False
+
+    def _sync_cpu_threads_ui(self, snap: HardwareSnapshot) -> None:
+        threads = snap.cpu_threads
+        if not threads:
+            return
+        active_cnt = sum(1 for t in threads if t.active)
+        topo = snap.cpu_topology_desc or f"{len(threads)} Threads"
+        self._threads_summary_lbl.set_text(f"{topo}  •  {active_cnt}/{len(threads)} Active")
+
+        if not self._thread_widgets:
+            while child := self._threads_grid.get_first_child():
+                self._threads_grid.remove(child)
+            by_core: dict[int, list] = {}
+            for t in threads:
+                by_core.setdefault(t.core_id, []).append(t)
+
+            for core_id, core_threads in sorted(by_core.items()):
+                tile = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+                tile.set_size_request(195, -1)
+                tile.set_hexpand(True)
+                tile.add_css_class("omen-core-tile")
+
+                hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                c_lbl = Gtk.Label(label=f"Core {core_id}", xalign=0, hexpand=True)
+                c_lbl.add_css_class("omen-card-title")
+                hdr.append(c_lbl)
+                if any(ct.is_pref_top for ct in core_threads):
+                    pref = Gtk.Label(label="★ Pref")
+                    pref.add_css_class("omen-pref-tag")
+                    hdr.append(pref)
+                tile.append(hdr)
+
+                for t_idx, ct in enumerate(core_threads):
+                    row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                    name_lbl = Gtk.Label(label=f"T{t_idx} (cpu{ct.cpu_id})", xalign=0, hexpand=True)
+                    name_lbl.add_css_class("omen-metric-sub")
+                    state_lbl = Gtk.Label(label="IDLE")
+                    state_lbl.add_css_class("omen-thread-idle")
+                    val_lbl = Gtk.Label(label="0%  --", xalign=1)
+                    val_lbl.add_css_class("omen-metric-sub")
+                    row.append(name_lbl)
+                    row.append(state_lbl)
+                    row.append(val_lbl)
+                    tile.append(row)
+                    self._thread_widgets[ct.cpu_id] = (state_lbl, val_lbl)
+
+                self._threads_grid.append(tile)
+
+        for t in threads:
+            pair = self._thread_widgets.get(t.cpu_id)
+            if not pair:
+                continue
+            state_lbl, val_lbl = pair
+            if not t.online:
+                state_lbl.set_text("OFFLINE")
+                state_lbl.remove_css_class("omen-thread-active")
+                state_lbl.add_css_class("omen-thread-idle")
+                val_lbl.set_text("--")
+                continue
+            if t.active:
+                state_lbl.set_text("ACTIVE")
+                state_lbl.remove_css_class("omen-thread-idle")
+                state_lbl.add_css_class("omen-thread-active")
+            else:
+                state_lbl.set_text("IDLE")
+                state_lbl.remove_css_class("omen-thread-active")
+                state_lbl.add_css_class("omen-thread-idle")
+            ghz = f"{t.freq_mhz / 1000.0:.2f}G" if t.freq_mhz is not None else "--"
+            val_lbl.set_text(f"{t.usage_pct:.0f}%  {ghz}")
 
     # ------------------------------------------------------------------
     # Hardware Control Handlers
@@ -866,13 +1165,64 @@ class OmenHubWindow(Adw.ApplicationWindow):
 
     def _on_toggle_max_fan_clicked(self, _btn: Gtk.Button) -> None:
         cur_max = self._latest_snap is not None and self._latest_snap.fan_mode == "max"
-        target = "auto" if cur_max else "max"
+        target = "auto" if (cur_max or self._fan_ramping) else "max"
+        if self._fan_ramping:
+            target = "max"
         self._apply_fan_mode(target)
 
     def _apply_fan_mode(self, mode: str) -> None:
+        self._fan_ramp_token += 1
+        token = self._fan_ramp_token
         self._desired_fan_mode = mode
         self._last_keepalive_ts = time.monotonic()
+
+        was_max = self._latest_snap is not None and self._latest_snap.fan_mode == "max"
+        if (
+            mode == "auto"
+            and was_max
+            and self._gradual_spindown
+            and self.hw.has_passwordless_polkit()
+        ):
+            self._fan_ramping = True
+            self._top_max_fan_btn.set_label("COOLING DOWN...")
+            self._toast("Gradually slowing fans down to Auto...")
+
+            def ramp_worker() -> None:
+                # Pulse Auto/Max in decreasing bursts over ~9s so fan inertia glides down smoothly
+                steps = [(1.4, 1.4), (2.2, 0.9), (2.8, 0.5)]
+                for auto_s, max_s in steps:
+                    if self._fan_ramp_token != token:
+                        return
+                    self.hw.set_fan_mode("auto")
+                    if self._sleep_unless_cancelled(auto_s, token):
+                        return
+                    self.hw.set_fan_mode("max")
+                    if self._sleep_unless_cancelled(max_s, token):
+                        return
+                if self._fan_ramp_token != token:
+                    return
+                ok, msg = self.hw.set_fan_mode("auto")
+                GLib.idle_add(self._on_fan_ramp_done, token, ok, msg)
+
+            threading.Thread(target=ramp_worker, daemon=True).start()
+            return
+
+        self._fan_ramping = False
         self._run_hw_action(self.hw.set_fan_mode, mode)
+
+    def _sleep_unless_cancelled(self, duration: float, token: int) -> bool:
+        end = time.monotonic() + duration
+        while time.monotonic() < end:
+            if self._fan_ramp_token != token:
+                return True
+            time.sleep(0.1)
+        return self._fan_ramp_token != token
+
+    def _on_fan_ramp_done(self, token: int, ok: bool, msg: str) -> bool:
+        if self._fan_ramp_token == token:
+            self._fan_ramping = False
+            self._on_hw_action_done(ok, msg)
+        return False
 
     def _apply_profile(self, profile: str) -> None:
         self._run_hw_action(self.hw.set_platform_profile, profile)
@@ -887,6 +1237,9 @@ class OmenHubWindow(Adw.ApplicationWindow):
 
     def _on_keepalive_toggled(self, sw: Gtk.Switch, _pspec) -> None:
         self._max_fan_keepalive = sw.get_active()
+
+    def _on_spindown_toggled(self, sw: Gtk.Switch, _pspec) -> None:
+        self._gradual_spindown = sw.get_active()
 
     # ------------------------------------------------------------------
     # Optimizer & Processes
@@ -936,6 +1289,7 @@ class OmenHubWindow(Adw.ApplicationWindow):
             row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
             row.add_css_class("omen-row-item")
             name_lbl = Gtk.Label(label=f"{p.name} (PID {p.pid})", xalign=0, hexpand=True)
+            name_lbl.set_ellipsize(Pango.EllipsizeMode.END)
             stat_lbl = Gtk.Label(label=f"CPU {p.cpu_pct:.1f}%  |  MEM {p.mem_pct:.1f}%  |  Nice {p.nice}")
             stat_lbl.add_css_class("omen-metric-sub")
             row.append(name_lbl)
@@ -1001,9 +1355,12 @@ class OmenHubWindow(Adw.ApplicationWindow):
                 label=f"{i.name} ({i.kind.upper()}, {i.state})  {i.ip_addr or 'No IP'} {i.link_speed}",
                 xalign=0,
                 hexpand=True,
+                wrap=True,
             )
             right = Gtk.Label(
                 label=f"↓ {i.rx_mbps:.2f} Mbps  |  ↑ {i.tx_mbps:.2f} Mbps  |  Total: {i.rx_total_mb:.0f} MB",
+                xalign=1,
+                wrap=True,
             )
             right.add_css_class("omen-metric-sub")
             row.append(left)
@@ -1021,7 +1378,9 @@ class OmenHubWindow(Adw.ApplicationWindow):
                 row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
                 row.add_css_class("omen-row-item")
                 lbl = Gtk.Label(label=f"[{proto.upper()}] {pname}", xalign=0, hexpand=True)
-                addr = Gtk.Label(label=f"{local_a} -> {remote_a}")
+                lbl.set_ellipsize(Pango.EllipsizeMode.END)
+                addr = Gtk.Label(label=f"{local_a} -> {remote_a}", xalign=1)
+                addr.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
                 addr.add_css_class("omen-metric-sub")
                 row.append(lbl)
                 row.append(addr)
@@ -1067,7 +1426,9 @@ class OmenHubWindow(Adw.ApplicationWindow):
             row.add_css_class("omen-row-item")
             info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)
             title = Gtk.Label(label=f"{g.name}  [{g.source}]", xalign=0)
+            title.set_ellipsize(Pango.EllipsizeMode.END)
             cmd_lbl = Gtk.Label(label=g.command, xalign=0)
+            cmd_lbl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
             cmd_lbl.add_css_class("omen-metric-sub")
             info.append(title)
             info.append(cmd_lbl)
@@ -1176,6 +1537,73 @@ class OmenHubWindow(Adw.ApplicationWindow):
         self._toast(msg)
         return False
 
+    def _on_bind_omen_hotkey(self, _btn: Gtk.Button) -> None:
+        ok, msg = register_omen_hotkeys()
+        self._update_hotkey_ui()
+        self._toast(msg if ok else f"Error: {msg}")
+
+    def _on_clear_omen_hotkey(self, _btn: Gtk.Button) -> None:
+        ok, msg = unregister_omen_hotkeys()
+        self._update_hotkey_ui()
+        self._toast(msg if ok else f"Error: {msg}")
+
+    def _on_detect_hotkey_clicked(self, _btn: Gtk.Button) -> None:
+        win = Gtk.Window(title="Press OMEN Keyboard Key", transient_for=self, modal=True)
+        win.set_default_size(400, 170)
+        win.add_css_class("omen-window")
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.set_margin_top(20)
+        box.set_margin_bottom(20)
+        box.set_margin_start(20)
+        box.set_margin_end(20)
+        win.set_child(box)
+
+        lbl = Gtk.Label(
+            label="Press the OMEN Hub button (or any shortcut key) on your keyboard now.\nPress Escape to cancel.",
+            xalign=0.5,
+            justify=Gtk.Justification.CENTER,
+            wrap=True,
+        )
+        lbl.add_css_class("omen-metric-sub")
+        box.append(lbl)
+
+        ctrl = Gtk.EventControllerKey()
+
+        def on_key_pressed(_c: Gtk.EventControllerKey, keyval: int, _keycode: int, state: Gdk.ModifierType) -> bool:
+            if keyval == Gdk.KEY_Escape:
+                win.close()
+                return True
+            if keyval in (
+                Gdk.KEY_Shift_L,
+                Gdk.KEY_Shift_R,
+                Gdk.KEY_Control_L,
+                Gdk.KEY_Control_R,
+                Gdk.KEY_Alt_L,
+                Gdk.KEY_Alt_R,
+                Gdk.KEY_Super_L,
+                Gdk.KEY_Super_R,
+            ):
+                return False
+            mask = state & (
+                Gdk.ModifierType.CONTROL_MASK
+                | Gdk.ModifierType.ALT_MASK
+                | Gdk.ModifierType.SHIFT_MASK
+                | Gdk.ModifierType.SUPER_MASK
+            )
+            accel = Gtk.accelerator_name(keyval, mask)
+            if accel:
+                ok, msg = register_omen_hotkeys(extra_binding=accel)
+                win.close()
+                self._update_hotkey_ui()
+                self._toast(f"Detected & bound '{accel}'" if ok else f"Error: {msg}")
+                return True
+            return False
+
+        ctrl.connect("key-pressed", on_key_pressed)
+        win.add_controller(ctrl)
+        win.present()
+
 
 class OmenHubApplication(Adw.Application):
     def __init__(self) -> None:
@@ -1183,10 +1611,28 @@ class OmenHubApplication(Adw.Application):
             application_id="com.hp.OmenGamingHubLinux",
             flags=Gio.ApplicationFlags.FLAGS_NONE,
         )
+        self._theme_connected = False
+
+    def _sync_theme(self, style_mgr: Adw.StyleManager, *_args) -> None:
+        is_dark = style_mgr.get_dark()
+        for win in self.get_windows():
+            if is_dark:
+                win.remove_css_class("omen-light")
+                win.add_css_class("omen-dark")
+            else:
+                win.remove_css_class("omen-dark")
+                win.add_css_class("omen-light")
+            if hasattr(win, "_cpu_chart"):
+                win._cpu_chart.queue_draw()
+                win._dgpu_chart.queue_draw()
+                win._net_chart.queue_draw()
 
     def do_activate(self) -> None:
         style_mgr = Adw.StyleManager.get_default()
-        style_mgr.set_color_scheme(Adw.ColorScheme.FORCE_DARK)
+        style_mgr.set_color_scheme(Adw.ColorScheme.DEFAULT)
+        if not self._theme_connected:
+            style_mgr.connect("notify::dark", self._sync_theme)
+            self._theme_connected = True
 
         provider = Gtk.CssProvider()
         provider.load_from_path(str(CSS_PATH))
@@ -1196,9 +1642,14 @@ class OmenHubApplication(Adw.Application):
             Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
         )
 
-        win = self.get_active_window()
-        if not win:
+        windows = self.get_windows()
+        if windows:
+            win = windows[0]
+            if hasattr(win, "unminimize"):
+                win.unminimize()
+        else:
             win = OmenHubWindow(self)
+        self._sync_theme(style_mgr)
         win.present()
 
 

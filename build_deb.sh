@@ -15,6 +15,7 @@ mkdir -p \
     "$BUILD_ROOT/usr/bin" \
     "$BUILD_ROOT/usr/share/applications" \
     "$BUILD_ROOT/usr/share/icons/hicolor/scalable/apps" \
+    "$BUILD_ROOT/usr/share/polkit-1/actions" \
     "$BUILD_ROOT/etc/polkit-1/rules.d" \
     "$OUT_DIR"
 
@@ -44,11 +45,33 @@ StartupWMClass=com.hp.OmenGamingHubLinux
 EOF
 chmod 0644 "$BUILD_ROOT/usr/share/applications/omen-gaming-hub.desktop"
 
+cat > "$BUILD_ROOT/usr/share/polkit-1/actions/com.hp.omenhub.policy" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>OMEN Gaming Hub (Linux)</vendor>
+  <action id="com.hp.omenhub.ctl">
+    <description>Control HP OMEN/Victus fan speed and thermal profile</description>
+    <message>Authentication is required to change hardware fan or thermal settings</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/opt/omen-gaming-hub/omen_ctl.py</annotate>
+  </action>
+</policyconfig>
+EOF
+chmod 0644 "$BUILD_ROOT/usr/share/polkit-1/actions/com.hp.omenhub.policy"
+
 cat > "$BUILD_ROOT/etc/polkit-1/rules.d/50-omen-hub.rules" <<'EOF'
 polkit.addRule(function(action, subject) {
-    if (action.id == "org.freedesktop.policykit.exec" &&
-        action.lookup("program") == "/usr/bin/python3" &&
-        action.lookup("command_line").indexOf("/opt/omen-gaming-hub/omen_ctl.py") !== -1 &&
+    if ((action.id == "com.hp.omenhub.ctl" ||
+         (action.id == "org.freedesktop.policykit.exec" &&
+          (action.lookup("program") == "/opt/omen-gaming-hub/omen_ctl.py" ||
+           (action.lookup("command_line") || "").indexOf("/opt/omen-gaming-hub/omen_ctl.py") !== -1))) &&
         subject.local && subject.active &&
         (subject.isInGroup("sudo") || subject.isInGroup("wheel") || subject.isInGroup("adm"))) {
         return polkit.Result.YES;
@@ -71,6 +94,18 @@ Description: Native Linux GTK4 port of HP OMEN Gaming Hub
  one-click Max Fan Boost, live CPU/GPU/RAM/Fan/NVMe vitals, system optimizer,
  network throughput & ping monitor, and boosted game launcher.
 EOF
+
+cat > "$BUILD_ROOT/DEBIAN/postinst" <<'EOF'
+#!/usr/bin/env bash
+set -e
+if [[ -n "${SUDO_USER:-}" ]]; then
+    uid="$(id -u "$SUDO_USER" 2>/dev/null || true)"
+    if [[ -n "$uid" && -S "/run/user/$uid/bus" ]]; then
+        su - "$SUDO_USER" -c "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus /usr/bin/python3 /opt/omen-gaming-hub/main.py --setup-hotkey" >/dev/null 2>&1 || true
+    fi
+fi
+EOF
+chmod 0755 "$BUILD_ROOT/DEBIAN/postinst"
 
 dpkg-deb --build --root-owner-group "$BUILD_ROOT" "$OUT_DEB"
 rm -rf "$APP_DIR/.deb_build"

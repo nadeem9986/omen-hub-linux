@@ -5,13 +5,38 @@ APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SYS_DIR="/opt/omen-gaming-hub"
 RULE_PATH="/etc/polkit-1/rules.d/50-omen-hub.rules"
 
+POLICY_PATH="/usr/share/polkit-1/actions/com.hp.omenhub.policy"
+
 write_polkit_rule() {
     local ctl_path="$1"
+    mkdir -p /etc/polkit-1/rules.d /usr/share/polkit-1/actions
+    cat > "$POLICY_PATH" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>OMEN Gaming Hub (Linux)</vendor>
+  <action id="com.hp.omenhub.ctl">
+    <description>Control HP OMEN/Victus fan speed and thermal profile</description>
+    <message>Authentication is required to change hardware fan or thermal settings</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">$ctl_path</annotate>
+  </action>
+</policyconfig>
+EOF
+    chmod 0644 "$POLICY_PATH"
+
     cat > "$RULE_PATH" <<EOF
 polkit.addRule(function(action, subject) {
-    if (action.id == "org.freedesktop.policykit.exec" &&
-        action.lookup("program") == "/usr/bin/python3" &&
-        action.lookup("command_line").indexOf("$ctl_path") !== -1 &&
+    if ((action.id == "com.hp.omenhub.ctl" ||
+         (action.id == "org.freedesktop.policykit.exec" &&
+          (action.lookup("program") == "$ctl_path" ||
+           (action.lookup("command_line") || "").indexOf("$ctl_path") !== -1))) &&
         subject.local && subject.active &&
         (subject.isInGroup("sudo") || subject.isInGroup("wheel") || subject.isInGroup("adm"))) {
         return polkit.Result.YES;
@@ -19,7 +44,7 @@ polkit.addRule(function(action, subject) {
 });
 EOF
     chmod 0644 "$RULE_PATH"
-    echo "Installed Polkit rule at $RULE_PATH (target: $ctl_path)"
+    echo "Installed Polkit policy ($POLICY_PATH) & rule ($RULE_PATH) for $ctl_path"
 }
 
 install_system() {
@@ -56,6 +81,13 @@ StartupWMClass=com.hp.OmenGamingHubLinux
 EOF
     chmod 0644 /usr/share/applications/omen-gaming-hub.desktop
     write_polkit_rule "$SYS_DIR/omen_ctl.py"
+    if [[ -n "${SUDO_USER:-}" ]]; then
+        local uid
+        uid="$(id -u "$SUDO_USER")"
+        if [[ -S "/run/user/$uid/bus" ]]; then
+            su - "$SUDO_USER" -c "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus /usr/bin/python3 $SYS_DIR/main.py --setup-hotkey" >/dev/null 2>&1 || true
+        fi
+    fi
     echo "Installed system-wide to $SYS_DIR. Launch with: omen-gaming-hub"
 }
 
@@ -65,7 +97,7 @@ uninstall_system() {
         exit 1
     fi
     rm -rf "$SYS_DIR" /usr/bin/omen-gaming-hub /usr/share/applications/omen-gaming-hub.desktop \
-        /usr/share/icons/hicolor/scalable/apps/omen-gaming-hub.svg "$RULE_PATH"
+        /usr/share/icons/hicolor/scalable/apps/omen-gaming-hub.svg "$RULE_PATH" "$POLICY_PATH"
     echo "Uninstalled system-wide OMEN Gaming Hub."
 }
 
@@ -120,6 +152,7 @@ fi
 if [[ "$(id -u)" -eq 0 ]]; then
     write_polkit_rule "$APP_DIR/omen_ctl.py"
 else
+    /usr/bin/python3 "$APP_DIR/main.py" --setup-hotkey || true
     echo "User launcher installed to $TARGET_HOME/.local/share/applications/omen-gaming-hub.desktop"
     echo "Tip: Run 'sudo $0 --system' for system-wide install, or 'sudo $0 --polkit-only' for passwordless controls."
 fi
